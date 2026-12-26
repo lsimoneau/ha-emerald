@@ -37,7 +37,7 @@ docker compose logs -f               # tail HA logs
 ## Design notes worth remembering
 
 **Two transports, one account.** Both HWS and EA state are pushed over AWS
-IoT MQTT (region `ap-southeast-2`, Cognito identity pool auth). HWS uses the
+IoT MQTT (region `ap-southeast-2`, Emerald sign-in token authorizer). HWS uses the
 upstream `emerald-hws` library — vendored as a runtime dep rather than
 reimplemented. EA uses our own `IhdBridge` (`ihd.py`) on the same MQTT
 endpoint; it polls `cur_consump` every 30 s and consumes auto-pushed

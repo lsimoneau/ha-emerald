@@ -64,7 +64,7 @@ class ElectricityAdvisorInfo:
     property_id: str
     serial_number: str
     mac_address: str
-    gateway_id: str  # LiveLink UUID — used as MQTT device_id in topic ep/ihd/+/{gateway_id}
+    gateway_id: str  # LiveLink UUID, used in MQTT topics ep/ihd/+/{gateway_id}
     name: str
     nmi: str | None
     impulse_rate: int | None  # field is labelled "Wh/imp" but is actually imp/kWh
@@ -90,7 +90,7 @@ class EmeraldRestClient:
         self._password = password
         self._token: str | None = None
 
-    async def async_login(self) -> None:
+    async def async_login(self) -> str:
         payload = {
             "app_version": "2.5.3",
             "device_name": "HomeAssistant",
@@ -101,9 +101,16 @@ class EmeraldRestClient:
         }
         body = await self._post("/customer/sign-in", payload, authed=False)
         token = body.get("token")
-        if not token:
+        if not isinstance(token, str) or not token:
             raise EmeraldAuthError("login response missing token")
         self._token = token
+        return token
+
+    async def async_get_mqtt_token(self, *, refresh: bool = False) -> str:
+        """Return the sign-in token used by Emerald's MQTT authorizer."""
+        if refresh or self._token is None:
+            return await self.async_login()
+        return self._token
 
     async def async_discover(self) -> Discovery:
         body = await self._get("/customer/property/list")

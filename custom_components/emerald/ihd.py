@@ -28,9 +28,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
 
-import boto3
-from awscrt import auth, io, mqtt5
+from awscrt import mqtt5
 from awscrt.mqtt5 import SubackReasonCode
 from awsiot import mqtt5_client_builder
 from homeassistant.core import HomeAssistant, callback
@@ -44,10 +45,10 @@ from .api import (
     EmeraldRestClient,
 )
 from .const import (
-    COGNITO_IDENTITY_POOL_ID,
     IHD_POLL_INTERVAL,
     IHD_RECONNECT_BACKOFF,
     IHD_STALE_RECONNECT_AFTER,
+    MQTT_AUTHORIZER_NAME,
     MQTT_HOST,
 )
 
@@ -113,7 +114,7 @@ class IhdBridge:
             ctx = self._gateways.setdefault(ea.gateway_id, _GatewayCtx(ea.gateway_id))
             ctx.ea_ids.append(ea.id)
         self._client: mqtt5.Client | None = None
-        self._connected = threading.Event()
+        self._connection_lock = asyncio.Lock()
         self._on_update: Callable[[], None] | None = None
         self._poll_unsub: Callable[[], None] | None = None
         # Monotonic timestamp of the last inbound MQTT message — the canonical
@@ -122,6 +123,7 @@ class IhdBridge:
         # failure; staleness here is the only reliable way to detect it.
         self._last_inbound_monotonic: float | None = None
         self._reconnect_in_progress = False
+        self._stopping = False
 
     # ---- public API used by the coordinator -------------------------------
 
@@ -136,7 +138,8 @@ class IhdBridge:
         # backlog bins the LiveLink uploads after we wake it up are skipped via
         # the `counted_through` watermark rather than double-counted.
         await self._async_seed_today()
-        await self._hass.async_add_executor_job(self._connect_blocking)
+        token = await self._rest.async_get_mqtt_token()
+        await self._hass.async_add_executor_job(self._connect_blocking, token)
         # Ask each gateway for its hw_id / serial so we can build sub_device_ids.
         await self._hass.async_add_executor_job(self._publish_get_gw_info_all)
         self._poll_unsub = async_track_time_interval(
@@ -177,81 +180,69 @@ class IhdBridge:
             )
 
     async def async_stop(self) -> None:
+        self._stopping = True
         if self._poll_unsub is not None:
             self._poll_unsub()
             self._poll_unsub = None
-        await self._hass.async_add_executor_job(self._disconnect_blocking)
+        async with self._connection_lock:
+            await self._hass.async_add_executor_job(self._disconnect_blocking)
 
     # ---- connection -------------------------------------------------------
 
-    def _connect_blocking(self) -> None:
-        region = MQTT_HOST.split(".")[2]
-        cognito = boto3.client("cognito-identity", region_name=region)
-        identity = cognito.get_id(IdentityPoolId=COGNITO_IDENTITY_POOL_ID)["IdentityId"]
-        creds = auth.AwsCredentialsProvider.new_cognito(
-            endpoint=f"cognito-identity.{region}.amazonaws.com",
-            identity=identity,
-            tls_ctx=io.ClientTlsContext(io.TlsContextOptions()),
-        )
-        self._connected.clear()
-        # No client_id — match emerald_hws's pattern (broker assigns a fresh
-        # `$GEN/<uuid>` per connect). A stable id triggers broker-side session
-        # takeover semantics that empirically didn't help our cold-start
-        # zombie and may actively race with the SUBACK.
-        client = mqtt5_client_builder.websockets_with_default_aws_signing(
+    def _connect_blocking(self, token: str) -> None:
+        # The broker now uses Emerald's sign-in token through its custom
+        # authorizer. The SDK appends the token to the MQTT username verbatim.
+        connected = threading.Event()
+        client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=MQTT_HOST,
-            region=region,
-            credentials_provider=creds,
-            on_lifecycle_connection_success=lambda _data: self._connected.set(),
+            auth_authorizer_name=MQTT_AUTHORIZER_NAME,
+            auth_token_key_name="token",
+            auth_token_value=quote(token, safe=""),
+            client_id=f"app_android_{uuid4().hex[:8]}",
+            on_lifecycle_connection_success=lambda _data: connected.set(),
             on_lifecycle_connection_failure=self._on_connection_failure,
             on_lifecycle_disconnection=self._on_lifecycle_disconnection,
             on_publish_received=self._on_publish_received,
         )
-        client.start()
-        if not self._connected.wait(timeout=30):
-            # Tear the half-built client down before raising — otherwise its
-            # background threads leak and the next reconnect attempt has to
-            # contend with them.
-            self._stop_client_blocking(client)
-            raise RuntimeError("IHD MQTT did not connect within 30s")
-        self._client = client
-        # Give the fresh connection a full staleness window before the next
-        # liveness check fires, so subscribe / get_gw_info round-trips have
-        # time to land. This is also our cold-start grace — emerald_hws's
-        # equivalent skips the watchdog entirely until first inbound, which
-        # works for heat pumps that always respond to `comp_query` but would
-        # leave us with no recovery path when the LiveLink stays silent.
-        self._last_inbound_monotonic = time.monotonic()
+        try:
+            client.start()
+            if not connected.wait(timeout=30):
+                raise RuntimeError("IHD MQTT did not connect within 30s")
+            # Allow a full staleness window for the first inbound messages.
+            self._last_inbound_monotonic = time.monotonic()
 
-        for gw_id in self._gateways:
-            for direction in ("from_dev", "from_gw"):
-                topic = f"ep/ihd/{direction}/{gw_id}"
-                suback = client.subscribe(
-                    subscribe_packet=mqtt5.SubscribePacket(
-                        subscriptions=[
-                            mqtt5.Subscription(
-                                topic_filter=topic,
-                                qos=mqtt5.QoS.AT_LEAST_ONCE,
-                            ),
-                        ],
-                    ),
-                ).result(20)
-                # The future resolves normally even when the broker rejected
-                # the subscribe (NOT_AUTHORIZED, throttled, etc). Without this
-                # check we'd happily start polling on a connection that will
-                # never receive anything.
-                bad = [c for c in suback.reason_codes if c not in _SUBSCRIBE_GRANTED]
-                if bad:
-                    raise RuntimeError(
-                        f"subscribe to {topic} rejected by broker: {bad}"
-                    )
+            for gw_id in self._gateways:
+                for direction in ("from_dev", "from_gw"):
+                    topic = f"ep/ihd/{direction}/{gw_id}"
+                    suback = client.subscribe(
+                        subscribe_packet=mqtt5.SubscribePacket(
+                            subscriptions=[
+                                mqtt5.Subscription(
+                                    topic_filter=topic,
+                                    qos=mqtt5.QoS.AT_LEAST_ONCE,
+                                ),
+                            ],
+                        ),
+                    ).result(20)
+                    # A rejected subscription can still resolve normally.
+                    bad = [
+                        c for c in suback.reason_codes if c not in _SUBSCRIBE_GRANTED
+                    ]
+                    if bad:
+                        raise RuntimeError(
+                            f"subscribe to {topic} rejected by broker: {bad}"
+                        )
+        except Exception:
+            self._stop_client_blocking(client)
+            raise
+
+        self._client = client
 
     def _disconnect_blocking(self) -> None:
         if self._client is None:
             return
         self._stop_client_blocking(self._client)
         self._client = None
-        self._connected.clear()
 
     def _stop_client_blocking(self, client: mqtt5.Client) -> None:
         # Wait on the stop future before declaring the old client dead.
@@ -274,11 +265,7 @@ class IhdBridge:
         _LOGGER.warning("ihd: MQTT connection failure: %s", data)
 
     def _on_lifecycle_disconnection(self, data: Any) -> None:
-        # Flip the flag and log; the next poll tick's staleness check is what
-        # actually drives recovery — we don't trust this callback alone, since
-        # the zombie-client case we're hardening against is precisely the one
-        # where it doesn't fire.
-        self._connected.clear()
+        # The staleness watchdog also catches silent connection failures.
         _LOGGER.warning("ihd: MQTT disconnected: %s", data)
 
     # ---- publish helpers (called from executor) ---------------------------
@@ -347,7 +334,9 @@ class IhdBridge:
                 )
             ).result(20)
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("ihd: publish %s to %s failed: %s", command, gateway_id, exc)
+            _LOGGER.warning(
+                "ihd: publish %s to %s failed: %s", command, gateway_id, exc
+            )
 
     # ---- inbound messages (called from MQTT thread) ------------------------
 
@@ -463,6 +452,8 @@ class IhdBridge:
     # ---- polling tick (HA event loop) -------------------------------------
 
     async def _async_poll_tick(self, _now: datetime) -> None:
+        if self._stopping or self._reconnect_in_progress:
+            return
         if self._is_stale():
             await self._async_force_reconnect()
             return  # next tick resumes normal polling on the fresh connection
@@ -478,7 +469,7 @@ class IhdBridge:
         return elapsed > IHD_STALE_RECONNECT_AFTER.total_seconds()
 
     async def _async_force_reconnect(self) -> None:
-        if self._reconnect_in_progress:
+        if self._stopping or self._reconnect_in_progress:
             return
         self._reconnect_in_progress = True
         try:
@@ -491,20 +482,29 @@ class IhdBridge:
                 "ihd: no inbound MQTT traffic for %ss; tearing down and reconnecting",
                 elapsed,
             )
-            await self._hass.async_add_executor_job(self._disconnect_blocking)
-            # Brief pause so the rebuild's SUBSCRIBE doesn't race AWS IoT's
-            # per-account subscribe throttle, which silently drops SUBACKs
-            # rather than returning a reason code.
-            await asyncio.sleep(IHD_RECONNECT_BACKOFF.total_seconds())
-            try:
-                await self._hass.async_add_executor_job(self._connect_blocking)
-            except Exception as exc:  # noqa: BLE001 — retry on the next tick
-                _LOGGER.warning(
-                    "ihd: reconnect failed (%s) — will retry next tick", exc
-                )
-                return
-            await self._hass.async_add_executor_job(self._publish_get_gw_info_all)
-            _LOGGER.info("ihd: reconnected")
+            async with self._connection_lock:
+                await self._hass.async_add_executor_job(self._disconnect_blocking)
+                # Respect the broker's subscribe throttle between sessions.
+                await asyncio.sleep(IHD_RECONNECT_BACKOFF.total_seconds())
+                if self._stopping:
+                    return
+                try:
+                    # An expired token can be the reason the old connection
+                    # stopped receiving messages. Sign in before rebuilding.
+                    token = await self._rest.async_get_mqtt_token(refresh=True)
+                    await self._hass.async_add_executor_job(
+                        self._connect_blocking, token
+                    )
+                except Exception as exc:  # noqa: BLE001 — retry on the next tick
+                    _LOGGER.warning(
+                        "ihd: reconnect failed (%s) — will retry next tick", exc
+                    )
+                    return
+                if not self._stopping:
+                    await self._hass.async_add_executor_job(
+                        self._publish_get_gw_info_all
+                    )
+                    _LOGGER.info("ihd: reconnected")
         finally:
             self._reconnect_in_progress = False
 

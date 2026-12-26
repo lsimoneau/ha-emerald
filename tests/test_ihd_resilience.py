@@ -13,9 +13,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from awscrt.mqtt5 import SubackReasonCode
 
-from custom_components.emerald.api import ElectricityAdvisorInfo
-from custom_components.emerald.const import IHD_STALE_RECONNECT_AFTER
+from custom_components.emerald.api import ElectricityAdvisorInfo, EmeraldRestClient
+from custom_components.emerald.const import (
+    IHD_STALE_RECONNECT_AFTER,
+    MQTT_AUTHORIZER_NAME,
+    MQTT_HOST,
+)
 from custom_components.emerald.ihd import IhdBridge
 
 
@@ -40,7 +45,9 @@ def _bridge() -> IhdBridge:
         return fn(*args)
 
     hass.async_add_executor_job = AsyncMock(side_effect=_run)
-    return IhdBridge(hass=hass, rest=AsyncMock(), infos=[_info()])
+    rest = AsyncMock(spec=EmeraldRestClient)
+    rest.async_get_mqtt_token.return_value = "fresh-token"
+    return IhdBridge(hass=hass, rest=rest, infos=[_info()])
 
 
 def _empty_packet() -> SimpleNamespace:
@@ -111,7 +118,8 @@ async def test_force_reconnect_runs_disconnect_then_connect(
     await bridge._async_force_reconnect()
 
     bridge._disconnect_blocking.assert_called_once()
-    bridge._connect_blocking.assert_called_once()
+    bridge._rest.async_get_mqtt_token.assert_awaited_once_with(refresh=True)
+    bridge._connect_blocking.assert_called_once_with("fresh-token")
     bridge._publish_get_gw_info_all.assert_called_once()
     assert bridge._reconnect_in_progress is False
 
@@ -127,7 +135,7 @@ async def test_force_reconnect_backs_off_between_disconnect_and_connect(
         side_effect=lambda: call_order.append("disconnect")
     )
     bridge._connect_blocking = MagicMock(
-        side_effect=lambda: call_order.append("connect")
+        side_effect=lambda _token: call_order.append("connect")
     )
     bridge._publish_get_gw_info_all = MagicMock()
 
@@ -183,3 +191,111 @@ async def test_poll_tick_polls_normally_when_fresh() -> None:
 
     bridge._async_force_reconnect.assert_not_called()
     bridge._publish_cur_consump.assert_called_once_with("EA1")
+
+
+def _mock_mqtt_builder(
+    monkeypatch: pytest.MonkeyPatch,
+    reason_code: SubackReasonCode = SubackReasonCode.GRANTED_QOS_1,
+) -> tuple[MagicMock, MagicMock]:
+    client = MagicMock()
+    client.subscribe.return_value.result.return_value = SimpleNamespace(
+        reason_codes=[reason_code]
+    )
+
+    def _build(**kwargs):
+        client.start.side_effect = lambda: kwargs[
+            "on_lifecycle_connection_success"
+        ](None)
+        return client
+
+    builder = MagicMock(side_effect=_build)
+    monkeypatch.setattr(
+        "custom_components.emerald.ihd.mqtt5_client_builder."
+        "websockets_with_custom_authorizer",
+        builder,
+    )
+    return builder, client
+
+
+def test_connect_uses_emerald_authorizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge = _bridge()
+    builder, client = _mock_mqtt_builder(monkeypatch)
+
+    bridge._connect_blocking("token+/=")
+
+    options = builder.call_args.kwargs
+    assert options["endpoint"] == MQTT_HOST
+    assert options["auth_authorizer_name"] == MQTT_AUTHORIZER_NAME
+    assert options["auth_token_key_name"] == "token"
+    assert options["auth_token_value"] == "token%2B%2F%3D"
+    assert options["client_id"].startswith("app_android_")
+    topics = [
+        call.kwargs["subscribe_packet"].subscriptions[0].topic_filter
+        for call in client.subscribe.call_args_list
+    ]
+    assert topics == ["ep/ihd/from_dev/GW1", "ep/ihd/from_gw/GW1"]
+    assert bridge._client is client
+
+
+def test_rejected_subscription_stops_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge = _bridge()
+    _, client = _mock_mqtt_builder(monkeypatch, SubackReasonCode.NOT_AUTHORIZED)
+
+    with pytest.raises(RuntimeError, match="rejected by broker"):
+        bridge._connect_blocking("token")
+
+    client.stop.assert_called_once()
+    assert bridge._client is None
+
+
+async def test_start_uses_cached_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge = _bridge()
+    bridge._async_seed_today = AsyncMock()
+    bridge._connect_blocking = MagicMock()
+    bridge._publish_get_gw_info_all = MagicMock()
+    monkeypatch.setattr(
+        "custom_components.emerald.ihd.async_track_time_interval", MagicMock()
+    )
+
+    await bridge.async_start()
+
+    bridge._rest.async_get_mqtt_token.assert_awaited_once_with()
+    bridge._connect_blocking.assert_called_once_with("fresh-token")
+
+
+async def test_login_refresh_failure_retries_next_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = _bridge()
+    bridge._disconnect_blocking = MagicMock()
+    bridge._connect_blocking = MagicMock()
+    bridge._publish_get_gw_info_all = MagicMock()
+    bridge._rest.async_get_mqtt_token.side_effect = [
+        RuntimeError("login failed"),
+        "another-token",
+    ]
+    monkeypatch.setattr(
+        "custom_components.emerald.ihd.asyncio.sleep", AsyncMock()
+    )
+
+    await bridge._async_force_reconnect()
+    bridge._connect_blocking.assert_not_called()
+    assert bridge._reconnect_in_progress is False
+
+    await bridge._async_force_reconnect()
+    bridge._connect_blocking.assert_called_once_with("another-token")
+
+
+async def test_rest_mqtt_token_is_cached_and_refreshed() -> None:
+    rest = EmeraldRestClient(AsyncMock(), "user@example.com", "password")
+    rest._post = AsyncMock(
+        side_effect=[{"token": "original-token"}, {"token": "refreshed-token"}]
+    )
+
+    assert await rest.async_get_mqtt_token() == "original-token"
+    assert await rest.async_get_mqtt_token() == "original-token"
+    rest._post.assert_awaited_once()
+
+    assert await rest.async_get_mqtt_token(refresh=True) == "refreshed-token"
+    assert await rest.async_get_mqtt_token() == "refreshed-token"
+    assert rest._post.await_count == 2

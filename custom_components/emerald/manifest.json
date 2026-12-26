@@ -9,5 +9,5 @@
   "integration_type": "hub",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/simoneau-louis/ha-emerald/issues",
-  "requirements": ["emerald-hws==0.0.27", "boto3>=1.40.0", "awsiotsdk>=1.24.0"]
+  "requirements": ["emerald-hws==0.2.1", "awsiotsdk>=1.24.0,<2.0.0"]
 }

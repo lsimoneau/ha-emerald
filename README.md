@@ -48,12 +48,12 @@ meantime.
 ## How it works
 
 - **Heat Pump:** the device's state and controls live on AWS IoT MQTT
-  (Cognito-authed WebSockets). The integration uses the upstream
+  (WebSockets authenticated with the Emerald sign-in token). It uses the upstream
   [`emerald-hws`](https://pypi.org/project/emerald-hws/) Python package as the
   transport layer and bridges its threaded callbacks into HA's event loop.
 - **Electricity Advisor:** state arrives over the same AWS IoT MQTT
-  endpoint as the heat pump. The integration polls the LiveLink for
-  `cur_consump` every 30 s (live wattage) and consumes the LiveLink's
+  endpoint and token-based authorizer as the heat pump. The integration polls
+  the LiveLink for `cur_consump` every 30 s (live wattage) and consumes its
   auto-pushed `ihd_10min` energy bins. The 30 s poll doubles as a
   keep-alive — the LiveLink only uploads while something is talking to
   it. Today's running total is seeded once on startup from the cloud

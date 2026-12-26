@@ -1459,18 +1459,17 @@ wheels = [
 
 [[package]]
 name = "emerald-hws"
-version = "0.0.27"
+version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "awsiotsdk" },
-    { name = "boto3" },
     { name = "requests", version = "2.32.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13.2'" },
     { name = "requests", version = "2.32.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13.2' and python_full_version < '3.14.2'" },
     { name = "requests", version = "2.33.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14.2'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6e/7d/74dfc58dc3a62a6affcd2d7bab2c7b228e5de9aa8503684bb09c00e8e75d/emerald_hws-0.0.27.tar.gz", hash = "sha256:89b9a6d56868da5c1f08f29ed5dabc6a95540c71154324b53390a0fe9fab5ab9", size = 37198, upload-time = "2026-04-07T10:08:31.373Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cc/7a/1cff18456d246b7a8565ab1032eb2ccc9b0c4146f0cf53e096010c52d634/emerald_hws-0.2.1.tar.gz", hash = "sha256:cc664e07ca860e237f6df0c1ebda7488a97e2d1af5c31264a2ac55335bbdeb87", size = 67931, upload-time = "2026-12-23T00:33:07.276Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/a8/df1047ce21ab2d50e9b0b28b1bc7861b501341c4f570e8b613bb25050fd6/emerald_hws-0.0.27-py3-none-any.whl", hash = "sha256:0295ebf4818af56b6946b98d60cbd54d66de8e2b3163ec55d4d88d72bd32d1be", size = 13069, upload-time = "2026-04-07T10:08:30Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/17/b3cee37301e2c9aa1312623068a931dbf42b5a8dea7f6e434272f803a577/emerald_hws-0.2.1-py3-none-any.whl", hash = "sha256:8a35da09a94a579fcb83fa45a967d4a57161514a77498d4cabc018a7dcfc6f1d", size = 25633, upload-time = "2026-12-23T00:33:06.086Z" },
 ]
 
 [[package]]
@@ -1795,7 +1794,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "emerald-hws", specifier = "==0.0.27" }]
+requires-dist = [{ name = "emerald-hws", specifier = "==0.2.1" }]
 
 [package.metadata.requires-dev]
 dev = [
